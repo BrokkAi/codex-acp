@@ -9,15 +9,17 @@ import type {
 } from "./CodexAcpServer";
 import {type Error as AcpError, type PlanEntry, RequestError} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection, type UpdateSessionEvent} from "./ACPSessionConnection";
+import {type AccountQuota, isQuotaExceeded, QuotaExceededError} from "./AccountQuota";
 import {normalizeSessionTitle} from "./SessionTitle";
 import type {
     AccountRateLimitsUpdatedNotification,
-    AccountUpdatedNotification,
     AgentMessageDeltaNotification,
     CodexErrorInfo,
     ConfigWarningNotification,
     DeprecationNoticeNotification,
     ErrorNotification,
+    HookCompletedNotification,
+    HookEventName,
     ItemCompletedNotification,
     ItemStartedNotification,
     ThreadItem,
@@ -40,13 +42,15 @@ import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
 import {CompactionReporter} from "./tool-calls/reporters/CompactionReporter";
 import {DynamicToolReporter} from "./tool-calls/reporters/DynamicToolReporter";
 import {FileChangeReporter} from "./tool-calls/reporters/FileChangeReporter";
+import {AgentMessageTextStream, renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {CodexItemStreamState} from "./CodexItemStreamState";
 import {PLAIN_TOOL_CALL_ITEM_TYPES} from "./CodexSessionToolCalls";
 import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationReporter";
 import {ImageViewReporter} from "./tool-calls/reporters/ImageViewReporter";
 import {McpToolReporter} from "./tool-calls/reporters/McpToolReporter";
 import {WebSearchReporter} from "./tool-calls/reporters/WebSearchReporter";
-import {CodexPlanStream} from "./CodexPlanStream";
+import {CodexPlanStream, structuredPlanUpdate} from "./CodexPlanStream";
+import {isWorkspaceRoutingUnavailableMessage} from "./CodexThreadErrors";
 import {
     createMessagePhaseMeta,
     createAgentTextMessageChunk,
@@ -54,21 +58,23 @@ import {
 } from "./ContentChunks";
 import {goalSessionInfoUpdate, sameThreadGoalSnapshot, toThreadGoalSnapshot} from "./ThreadGoalSnapshot";
 import {logger} from "./Logger";
+import {recordOrNull} from "./permissions/json";
 import {
     AIR_EXTENSION_VERSION,
     AIR_EXTENSION_VERSION_KEY,
     AIR_META_KEY,
     AIR_SESSION_FAILURE_KEY,
     JETBRAINS_META_KEY,
+    withAirMetadata,
 } from "./AirExtension";
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
 import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
 import type {SubagentState} from "./subagents/AcpSubagents";
-import {mergeRateLimitSnapshot} from "./RateLimitsMap";
+import {updateRateLimits} from "./RateLimitsMap";
 import {AGENT_FILE_CHANGE_REPORT_MAX_DIFF_BYTES} from "./AgentFileChangeReport";
 import {createSessionNotice} from "./SessionNotice";
 import {isStaleAutomaticTitleEcho} from "./SessionIndexTitles";
-import {readableServiceErrorMessage} from "./ServiceErrorMessage";
+import {readableServiceErrorMessage, userFacingFailureMessage} from "./ServiceErrorMessage";
 
 export { stripShellPrefix };
 
@@ -136,11 +142,6 @@ const SESSION_FAILURE_POLICY: Record<CodexFailureKind, SessionFailurePolicy> = {
     },
 };
 
-const SYNTHETIC_FAILURE_TITLE: Record<"transport_lost" | "internal_error", string> = {
-    transport_lost: "Connection to Codex was lost.",
-    internal_error: "Codex encountered an internal error.",
-};
-
 /**
  * Records sharing an id form one logical banner whose revisions must increase; a new id restarts at 1.
  */
@@ -160,6 +161,9 @@ const STRING_CODEX_ERROR_CATEGORIES: Partial<Record<StringCodexErrorInfo, CodexF
     contextWindowExceeded: "context_exhausted",
     sessionBudgetExceeded: "budget_exhausted",
     usageLimitExceeded: "quota_exhausted",
+    apiKeySpendLimitExceeded: "quota_exhausted",
+    projectSpendLimitExceeded: "quota_exhausted",
+    organizationSpendLimitExceeded: "quota_exhausted",
     rateLimitExceeded: "rate_limited",
     flexUnavailable: "provider_error",
     serverOverloaded: "overloaded",
@@ -190,18 +194,58 @@ export function failureWasShownAsMessage(error: unknown): boolean {
     return error instanceof RequestError && failuresShownAsMessages.has(error);
 }
 
+/** What a hook of the event blocks, for the title of its notice. */
+function hookBlockTarget(eventName: HookEventName): string {
+    switch (eventName) {
+        case "userPromptSubmit":
+            return "the prompt";
+        case "preToolUse":
+        case "permissionRequest":
+            return "the tool call";
+        case "postToolUse":
+            return "the tool result";
+        case "preModelRequest":
+            return "the model request";
+        case "preCompact":
+            return "the compaction";
+        case "subagentStart":
+            return "the subagent";
+        case "postModelRequest":
+        case "postCompact":
+        case "sessionStart":
+        case "sessionEnd":
+        case "subagentStop":
+        case "stop":
+        case "interrupt":
+            return "the request";
+    }
+}
+
+/**
+ * Numbers failure and advisory ids for the adapter process. Each prompt gets its own event handler, so the counter
+ * must outlive a handler: otherwise the first advisory of every prompt gets the same id and revision.
+ */
+export class SessionFailureIds {
+    private next = 1;
+
+    constructor(private readonly epoch: string) {}
+
+    allocate(): string {
+        return `${this.epoch}:${this.next++}`;
+    }
+}
+
 export class CodexEventHandler {
 
     private readonly sessionState: SessionState;
     private readonly supportsTypedSessionFailures: boolean;
-    private readonly sessionFailureEpoch: string;
+    private readonly sessionFailureIds: SessionFailureIds;
     private readonly pendingErrors: ErrorNotification[] = [];
     private readonly failuresById = new Map<string, SessionFailure>();
     private readonly activeFailureIdByScope = new Map<string, string>();
     private readonly failureTurnIdById = new Map<string, string | undefined>();
     private readonly allocatedFailureScopes = new Set<string>();
     private lastSessionNotice: {key: string; failure: SessionFailure} | undefined;
-    private nextNoticeId = 1;
     private failure: RequestError | null = null;
     private terminalTurnError: {turnId: string; error: ErrorNotification["error"]} | null = null;
     private completedPlan: CompletedPlan | null = null;
@@ -218,24 +262,21 @@ export class CodexEventHandler {
     private latestRootTurnId: string | null = null;
     private readonly collectTurnDiffs: boolean;
     private readonly subagents: SubagentEventRouter;
-    /** Connection-level `authStatus` sink; the app-server account push feeds it. */
-    private readonly onAccountUpdated: ((notification: AccountUpdatedNotification) => void) | undefined;
 
     constructor(
         connection: AcpClientConnection,
         sessionState: SessionState,
         supportsTypedSessionFailures: boolean,
-        sessionFailureEpoch: string,
+        sessionFailureIds: SessionFailureIds,
         subagents: SubagentEventRouter,
-        onAccountUpdated: ((notification: AccountUpdatedNotification) => void) | undefined,
         collectTurnDiffs: boolean,
         private readonly supportsCompaction: boolean,
         private readonly supportsNotices: boolean,
+        private readonly accountQuota?: AccountQuota,
     ) {
-        this.onAccountUpdated = onAccountUpdated;
         this.sessionState = sessionState;
         this.supportsTypedSessionFailures = supportsTypedSessionFailures;
-        this.sessionFailureEpoch = sessionFailureEpoch;
+        this.sessionFailureIds = sessionFailureIds;
         this.session = new ACPSessionConnection(connection, sessionState.sessionId);
         this.renderer = new AcpToolCallRenderer(sessionState.clientCapabilities);
         this.plans = new CodexPlanStream(this.session, sessionState.clientCapabilities);
@@ -257,7 +298,13 @@ export class CodexEventHandler {
         if (this.isAuthenticationRequiredError(error?.codexErrorInfo ?? null)) {
             return {code: -32000, message: "Authentication required"};
         }
+        if (error && isQuotaExceeded(error.codexErrorInfo)) return this.quotaError(error).toAcpError();
         return {code: -32603, message: readableServiceErrorMessage(error?.message ?? "Codex turn failed.")};
+    }
+
+    private quotaError(error: ErrorNotification["error"], meta?: Record<string, unknown> | null): QuotaExceededError {
+        const data = this.accountQuota?.exceededData(error.codexErrorInfo, this.sessionState.currentModelId);
+        return new QuotaExceededError(error.message, data, meta);
     }
 
     private recordTerminalTurnError(notification: ServerNotification): void {
@@ -303,8 +350,9 @@ export class CodexEventHandler {
         return this.createSessionFailureMeta(failure);
     }
 
-    recordSyntheticTerminalFailure(kind: "transport_lost" | "internal_error", turnId: string | null): void {
-        this.recordSessionFailure(kind, turnId ?? undefined, "error", SYNTHETIC_FAILURE_TITLE[kind]);
+    /** Records a prompt failure that Codex did not report as a turn error, titled by {@link userFacingFailureMessage}. */
+    recordSyntheticTerminalFailure(kind: "transport_lost" | "internal_error", turnId: string | null, error: unknown): void {
+        this.recordSessionFailure(kind, turnId ?? undefined, "error", userFacingFailureMessage(error));
     }
 
     /**
@@ -332,18 +380,18 @@ export class CodexEventHandler {
         await this.finishCompactionsForNotification(notification);
         if (this.isAuthenticationRequiredError(notification.params.error.codexErrorInfo)) return;
         if (notification.params.willRetry) {
-            await this.session.update(this.createSessionFailureUpdate(this.recordRetryWarning(notification.params, false)));
+            await this.publishUpdate(this.createSessionFailureUpdate(this.recordRetryWarning(notification.params, false)));
             return;
         }
         const failure = this.recordSessionFailure(
-            this.sessionFailureKind(notification.params.error.codexErrorInfo),
+            this.sessionFailureKind(notification.params.error),
             notification.params.turnId,
             "error",
             notification.params.error.message,
             undefined,
             false,
         );
-        await this.session.update(this.createSessionFailureUpdate(failure));
+        await this.publishUpdate(this.createSessionFailureUpdate(failure));
     }
 
     async flushPendingErrors(): Promise<void> {
@@ -354,7 +402,7 @@ export class CodexEventHandler {
         for (const error of errors) {
             const update = await this.createErrorEvent(error);
             if (update) {
-                await this.session.update(update);
+                await this.publishUpdate(update);
             }
         }
     }
@@ -370,7 +418,17 @@ export class CodexEventHandler {
     }
 
     async clearSessionFailure(): Promise<void> {
+        const failure = this.sessionState.sessionFailure;
         delete this.sessionState.sessionFailure;
+        if (!failure || this.session.protocolVersion !== 2) return;
+        await this.session.patchSessionMetadata(metadata => {
+            const jetbrains = recordOrNull(metadata[JETBRAINS_META_KEY]);
+            const air = recordOrNull(jetbrains?.[AIR_META_KEY]);
+            const published = recordOrNull(air?.[AIR_SESSION_FAILURE_KEY]);
+            if (!air || published?.["id"] !== failure.id || published?.["revision"] !== failure.revision) return null;
+            const {[AIR_SESSION_FAILURE_KEY]: _failure, ...currentAir} = air;
+            return {[JETBRAINS_META_KEY]: {...jetbrains, [AIR_META_KEY]: currentAir}};
+        });
     }
 
     async completeSuccessfulTurn(turnId: string | null): Promise<void> {
@@ -379,12 +437,20 @@ export class CodexEventHandler {
         const active = this.sessionState.sessionFailure;
         if (active?.id !== this.activeFailureIdByScope.get(turnId) || active?.severity !== "warning") return;
         this.activeFailureIdByScope.delete(turnId);
-        delete this.sessionState.sessionFailure;
+        await this.clearSessionFailure();
     }
 
     async handleFailedTurn(turn: Turn): Promise<void> {
         if (turn.status === "failed" && this.isAuthenticationRequiredError(turn.error?.codexErrorInfo ?? null)) {
             this.failure = RequestError.authRequired();
+            return;
+        }
+        if (turn.status === "failed" && turn.error && isQuotaExceeded(turn.error.codexErrorInfo)
+            && this.failure === null && (!this.supportsTypedSessionFailures || this.session.protocolVersion === 1)) {
+            if (this.supportsTypedSessionFailures) {
+                this.recordTypedSessionFailure({threadId: this.sessionState.sessionId, turnId: turn.id, error: turn.error, willRetry: false});
+            }
+            this.failure = this.quotaError(turn.error, this.getTerminalSessionFailureMeta(turn.id));
             return;
         }
         const activeFailure = this.sessionState.sessionFailure;
@@ -436,9 +502,13 @@ export class CodexEventHandler {
         await this.finishCompactionsForNotification(notification);
         const closingChildren = this.subagents.closingChildSessions(notification);
         for (const child of closingChildren) {
+            // Discover processes that outlived the child turn before finalizing its foreground tools.
+            await this.sessionState.asyncTasks.reconcile(child.threadId, child.sessionId);
             if (this.subagents instanceof StandardSubagentEventRouter) {
                 const turnId = notification.method === "turn/completed" ? notification.params.turn.id : undefined;
-                for (const update of this.subagents.openToolCalls(child.threadId)?.finishOutstanding(turnId) ?? []) {
+                for (const update of this.subagents.openToolCalls(child.threadId)?.finishOutstanding(
+                    turnId, id => this.session.forSession(child.sessionId).hasBackgroundItem({type: "terminal", terminalId: id}),
+                ) ?? []) {
                     await this.session.update(update, child.sessionId);
                 }
             }
@@ -446,7 +516,6 @@ export class CodexEventHandler {
                 child.state === "cancelled" ? "cancelled" : "failed",
                 child.sessionId,
             );
-            await this.sessionState.asyncTasks.reconcile(child.threadId, child.sessionId);
         }
         const handledBySubagents = await this.subagents.handle(notification);
         for (const buffered of this.subagents.takeBufferedNotifications()) {
@@ -460,18 +529,28 @@ export class CodexEventHandler {
             && notification.params.item.type === "commandExecution") {
             updateEvent = await this.createUpdateEvent(notification);
         }
-        if (!handledBySubagents) {
+        const finishTerminal = this.session.protocolVersion === 2 && notification.method === "item/completed"
+            && notification.params.item.type === "commandExecution";
+        if (!handledBySubagents && !finishTerminal) {
             await this.sessionState.asyncTasks.handleNotification(
                 notification,
                 this.subagents.notificationSessionId(notification),
                 toolCallTitle(updateEvent),
             );
         }
-        if (handledBySubagents) return;
+        if (handledBySubagents) {
+            if (notification.method === "item/completed") {
+                await this.sessionState.asyncTasks.handleNotification(notification, this.subagents.notificationSessionId(notification));
+            }
+            return;
+        }
         if (ignoredBySubagents) return;
         if (updateEvent === undefined) updateEvent = await this.createUpdateEvent(notification);
         if (updateEvent) {
-            await this.session.update(updateEvent, this.subagents.notificationSessionId(notification));
+            await this.publishUpdate(updateEvent, this.subagents.notificationSessionId(notification));
+        }
+        if (finishTerminal) {
+            await this.sessionState.asyncTasks.handleNotification(notification, this.subagents.notificationSessionId(notification));
         }
     }
 
@@ -604,9 +683,14 @@ export class CodexEventHandler {
                 this.openToolCalls(threadId).complete(item.id);
                 return await this.completeItemEvent(notification.params);
             }
-            case "turn/plan/updated":
+            case "turn/plan/updated": {
                 this.completeRetryIncidentOnTurnProgress(notification.params.threadId);
-                return await this.updatePlan(notification.params);
+                const update = this.updatePlan(notification.params);
+                if (notification.params.plan.length !== 0 || update.sessionUpdate !== "plan_update") return update;
+                // Older clients clear the checklist even if they don't act on plan_removed.
+                await this.publishUpdate(update, this.subagents.notificationSessionId(notification));
+                return {sessionUpdate: "plan_removed", planId: update.plan.planId};
+            }
             case "turn/diff/updated":
                 if (notification.params.threadId === this.sessionState.sessionId) {
                     this.completeRetryIncidentOnTurnProgress(notification.params.threadId);
@@ -642,33 +726,36 @@ export class CodexEventHandler {
                 this.latestRootTurnId = this.sessionState.currentTurnId ?? this.latestRootTurnId;
                 this.sessionState.currentTurnId = null;
                 this.sessionState.interruptTurnId = null;
-                if (this.session.protocolVersion === 2 && notification.params.turn.status === "failed") {
-                    for (const update of this.sessionState.openToolCalls.finishOutstanding()) {
+                if (this.session.protocolVersion === 2) {
+                    for (const update of this.sessionState.openToolCalls.finishOutstanding(notification.params.turn.id,
+                        id => this.session.hasBackgroundItem({type: "terminal", terminalId: id}))) {
                         await this.session.update(update, this.subagents.notificationSessionId(notification));
                     }
+                } else {
+                    this.sessionState.openToolCalls.clear();
                 }
                 this.sessionState.toolCallReports.releaseOpen(this.subagents.notificationSessionId(notification));
-                // An item that missed its item/completed (e.g. dropped by a provider restart
-                // mid-turn) must not linger past its own turn and get failed by a later restart.
-                this.sessionState.openToolCalls.clear();
                 return this.executionUpdate("idle", notification.params.turn.id);
             case "thread/tokenUsage/updated":
                 return this.createUsageUpdate(notification.params);
-            case "thread/name/updated":
-                if (isStaleAutomaticTitleEcho(this.sessionState, normalizeSessionTitle(notification.params.threadName))) {
-                    this.sessionState.titleGen?.observeRename();
+            case "thread/name/updated": {
+                const title = normalizeSessionTitle(notification.params.threadName);
+                this.sessionState.titleGen?.observeRename();
+                const explicitEcho = this.sessionState.sessionIndexExplicitTitle === title;
+                if (isStaleAutomaticTitleEcho(this.sessionState, title)) return null;
+                // session/set_title already sent this title before its response.
+                if (this.session.protocolVersion === 2 && explicitEcho && this.sessionState.sessionTitle === title) {
                     return null;
                 }
-                this.sessionState.sessionTitle = normalizeSessionTitle(notification.params.threadName);
+                this.sessionState.sessionTitle = title;
                 this.sessionState.sessionTitleSource = notification.params.threadName == null
                     ? "unset"
                     : "explicit";
-                this.sessionState.titleGen?.observeRename();
-                return {
-                    sessionUpdate: "session_info_update",
-                    title: this.sessionState.sessionTitle,
-                };
+                return {sessionUpdate: "session_info_update", title};
+            }
             case "thread/status/changed":
+                // `thread/revert` reloads the thread: it reports `notLoaded`, then `idle`, as before the rewind.
+                if (this.sessionState.rewinding && notification.params.threadId === this.sessionState.sessionId) return null;
                 return this.createCodexSessionInfoUpdate({
                     threadStatus: notification.params.status,
                 });
@@ -684,9 +771,15 @@ export class CodexEventHandler {
                 return this.createCodexSessionInfoUpdate({
                     closed: true,
                 });
-            case "item/commandExecution/outputDelta":
+            case "item/commandExecution/outputDelta": {
                 this.completeRetryIncidentOnTurnProgress(notification.params.threadId);
-                return this.renderer.render(this.streamsFor(notification.params.threadId).commands.outputDelta(notification.params.itemId, notification.params.delta));
+                const commands = this.streamsFor(notification.params.threadId).commands;
+                if (this.session.forSession(this.subagents.notificationSessionId(notification))
+                    .hasBackgroundItem({type: "terminal", terminalId: notification.params.itemId})) {
+                    commands.observeTerminal(notification.params.itemId);
+                }
+                return this.renderer.render(commands.outputDelta(notification.params.itemId, notification.params.delta));
+            }
             case "item/mcpToolCall/progress":
                 this.completeRetryIncidentOnTurnProgress(notification.params.threadId);
                 // AIR does not show MCP progress.
@@ -699,12 +792,14 @@ export class CodexEventHandler {
                 this.handleRateLimitsUpdated(notification.params);
                 return null;
             case "account/updated":
-                this.onAccountUpdated?.(notification.params);
+                // The connection observes this even when it has no sessions.
                 return null;
             case "configWarning":
                 return await this.createConfigWarningEvent(notification.params);
             case "warning":
                 return this.createWarningEvent(notification.params);
+            case "hook/completed":
+                return this.createHookCompletedEvent(notification.params);
             case "guardianWarning":
                 return null;
             case "deprecationNotice":
@@ -748,11 +843,17 @@ export class CodexEventHandler {
                 return this.createThreadGoalUpdatedEvent(notification.params);
             case "thread/goal/cleared":
                 return this.createThreadGoalClearedEvent(notification.params);
-            case "item/commandExecution/terminalInteraction":
-                return this.renderer.render(this.streamsFor(notification.params.threadId).commands.terminalInput(
-                    notification.params.itemId,
-                    notification.params.stdin,
-                ));
+            case "item/commandExecution/terminalInteraction": {
+                const commands = this.streamsFor(notification.params.threadId).commands;
+                if (this.session.forSession(this.subagents.notificationSessionId(notification))
+                    .hasBackgroundItem({type: "terminal", terminalId: notification.params.itemId})) {
+                    commands.observeTerminal(notification.params.itemId);
+                }
+                return this.renderer.render(commands.terminalInput(notification.params.itemId, notification.params.stdin));
+            }
+            case "thread/section/changed":
+                // Thread sections have no ACP session update counterpart.
+                return null;
             case "thread/attachment/updated":
                 // Persisted attachment metadata has no ACP session update counterpart.
                 return null;
@@ -767,6 +868,8 @@ export class CodexEventHandler {
             case "thread/readState/changed":
             case "thread/prediction/updated":
             case "thread/deleted":
+            case "thread/search/partial": // ACP does not request streaming thread search.
+            case "thread/sample/textDelta": // Prompt suggestions use the completed sample response.
             case "thread/reverted":
             case "thread/queue/changed":
             case "project/changed":
@@ -775,7 +878,6 @@ export class CodexEventHandler {
             case "thread/environment/disconnected":
             case "command/exec/outputDelta":
             case "hook/started":
-            case "hook/completed":
             case "turn/moderationMetadata":
             case "item/fileChange/outputDelta":
             case "item/fileChange/patchUpdated":
@@ -822,6 +924,22 @@ export class CodexEventHandler {
         return {sessionUpdate: "session_info_update", _meta: {execution: {version: 1, revision: this.sessionState.executionRevision, status, turnId}}};
     }
 
+    /** These fact builders produce partial owned namespaces, unlike raw metadata patches. */
+    private publishUpdate(update: UpdateSessionEvent, sessionId = this.sessionState.sessionId): Promise<void> {
+        if (this.session.protocolVersion !== 2 || update.sessionUpdate !== "session_info_update" || update._meta == null) {
+            return this.session.update(update, sessionId);
+        }
+        const {_meta, sessionUpdate: _tag, ...fields} = update;
+        return this.session.forSession(sessionId).patchSessionMetadata(current => {
+            const metadata = {..._meta};
+            const codex = recordOrNull(_meta["codex"]);
+            if (codex) metadata["codex"] = {...recordOrNull(current["codex"]), ...codex};
+            const air = recordOrNull(recordOrNull(_meta[JETBRAINS_META_KEY])?.[AIR_META_KEY]);
+            if (air) metadata[JETBRAINS_META_KEY] = withAirMetadata(current, air)[JETBRAINS_META_KEY];
+            return metadata;
+        }, fields);
+    }
+
     private createCodexSessionInfoUpdate(codexMetadata: Record<string, unknown>): UpdateSessionEvent {
         return {
             sessionUpdate: "session_info_update",
@@ -831,10 +949,40 @@ export class CodexEventHandler {
         };
     }
 
-    private async createTextEvent(event: AgentMessageDeltaNotification): Promise<UpdateSessionEvent> {
-        const phase = this.streamsFor(event.threadId).agentMessagePhases.get(event.itemId) ?? null;
+    private async createTextEvent(event: AgentMessageDeltaNotification): Promise<UpdateSessionEvent | null> {
+        const streams = this.streamsFor(event.threadId);
+        let stream = streams.agentMessageTexts.get(event.itemId);
+        if (stream === undefined) {
+            stream = new AgentMessageTextStream();
+            streams.agentMessageTexts.set(event.itemId, stream);
+        }
+        const text = stream.push(event.delta, this.workingDirectory(event.threadId));
+        return this.createAgentMessageText(text, event.itemId, event.threadId);
+    }
+
+    /**
+     * Sends the text that streaming held back, once the message is complete. A message that
+     * arrives whole, without deltas (an async question, for one), is sent in full.
+     */
+    private flushAgentMessageText(item: ThreadItem & { type: "agentMessage" }, threadId: string): UpdateSessionEvent | null {
+        const streams = this.streamsFor(threadId);
+        const stream = streams.agentMessageTexts.get(item.id);
+        streams.agentMessageTexts.delete(item.id);
+        const cwd = this.workingDirectory(threadId);
+        const text = stream ? stream.flush(cwd) : renderAgentMessageText(item.text, cwd);
+        return this.createAgentMessageText(text, item.id, threadId);
+    }
+
+    private workingDirectory(threadId: string): string {
+        return threadId !== this.sessionState.sessionId && this.subagents instanceof StandardSubagentEventRouter
+            ? this.subagents.workingDirectory(threadId, this.sessionState.cwd) : this.sessionState.cwd;
+    }
+
+    private createAgentMessageText(text: string, itemId: string, threadId: string): UpdateSessionEvent | null {
+        if (text.length === 0) return null;
+        const phase = this.streamsFor(threadId).agentMessagePhases.get(itemId) ?? null;
         const meta = createMessagePhaseMeta(phase, this.sessionState.clientCapabilities.airClient);
-        return createAgentTextMessageChunk(event.delta, event.itemId, meta);
+        return createAgentTextMessageChunk(text, itemId, meta);
     }
 
     private async createConfigWarningEvent(event: ConfigWarningNotification): Promise<UpdateSessionEvent> {
@@ -867,6 +1015,27 @@ export class CodexEventHandler {
             return this.createSessionFailureUpdate(this.recordSessionNotice(event.message));
         }
         return createAgentTextMessageChunk(`Warning: ${event.message}\n\n`);
+    }
+
+    /**
+     * A hook that blocks or stops Codex can end the turn before the model runs. Without this the client sees
+     * an empty turn and no reason. Other hook results do not change what Codex does, so they stay silent.
+     */
+    private createHookCompletedEvent({run}: HookCompletedNotification): UpdateSessionEvent | null {
+        if (run.status !== "blocked" && run.status !== "stopped") return null;
+        const eventName = run.eventName.charAt(0).toUpperCase() + run.eventName.slice(1);
+        const title = `${eventName} hook ${run.status === "blocked" ? `blocked ${hookBlockTarget(run.eventName)}` : "stopped the turn"}`;
+        // Context entries are text the hook adds to the model input, not a reason.
+        const reason = run.entries
+            .filter(entry => entry.kind !== "context")
+            .map(entry => entry.text.trim())
+            .filter(text => text.length > 0)
+            .join("\n") || null;
+        if (this.supportsNotices) return createSessionNotice("warning", title, reason);
+        if (this.supportsTypedSessionFailures) {
+            return this.createSessionFailureUpdate(this.recordSessionNotice(...this.sessionNoticeContent(title, reason)));
+        }
+        return createAgentTextMessageChunk(reason === null ? `${title}.\n\n` : `${title}: ${reason}\n\n`);
     }
 
     private createModelReroutedEvent(event: ModelReroutedNotification): UpdateSessionEvent {
@@ -972,8 +1141,14 @@ export class CodexEventHandler {
                 return this.renderer.render(DynamicToolReporter.completed(event.item));
             case "mcpToolCall":
                 return this.renderer.render(McpToolReporter.completed(event.item));
-            case "commandExecution":
-                return this.renderer.render(this.streamsFor(event.threadId).commands.completed(event.item, true));
+            case "commandExecution": {
+                const commands = this.streamsFor(event.threadId).commands;
+                if (this.session.forSession(this.subagents.notificationSessionId({method: "item/completed", params: event}))
+                    .hasBackgroundItem({type: "terminal", terminalId: event.item.id})) {
+                    commands.observeTerminal(event.item.id);
+                }
+                return this.renderer.render(commands.completed(event.item, true));
+            }
             case "imageView":
                 if (this.streamsFor(event.threadId).emittedImageViewItems.delete(event.item.id)) {
                     return null;
@@ -994,17 +1169,9 @@ export class CodexEventHandler {
                 return this.renderer.render(this.subagents.legacyCollaborationCompleted(event.item));
             case "agentMessage":
                 this.rememberAgentMessagePhase(event.item, event.threadId);
-                if (event.item.delivery !== "async") return null;
-                const key = `${event.threadId}:${event.item.id}`;
-                const emitted = this.sessionState.emittedAsyncMessages ??= new Set<string>();
-                if (emitted.has(key)) return null;
-                emitted.add(key);
-                return createAgentTextMessageChunk(event.item.text, event.item.id,
-                    createMessagePhaseMeta(event.item.phase, this.sessionState.clientCapabilities.airClient));
+                return this.flushAgentMessageText(event.item, event.threadId);
             case "plan":
                 return await this.createCompletedPlanEvent(event.item);
-            case "exitedReviewMode":
-                return this.createExitedReviewModeEvent(event.item);
             case "contextCompaction":
                 return this.supportsCompaction
                     ? this.sessionState.compactions.complete(
@@ -1020,6 +1187,7 @@ export class CodexEventHandler {
             case "userMessage":
             case "hookPrompt":
             case "enteredReviewMode":
+            case "exitedReviewMode":
                 return null;
         }
     }
@@ -1049,14 +1217,6 @@ export class CodexEventHandler {
         return completed.update;
     }
 
-    private createExitedReviewModeEvent(item: ThreadItem & { type: "exitedReviewMode" }): UpdateSessionEvent | null {
-        const text = item.review.trim();
-        if (text.length === 0) {
-            return null;
-        }
-        return createAgentTextMessageChunk(text);
-    }
-
     private createContextCompactedEvent(): UpdateSessionEvent {
         if (!this.supportsNotices) {
             return createAgentTextMessageChunk("*Context compacted to fit the model's context window.*\n\n");
@@ -1079,17 +1239,14 @@ export class CodexEventHandler {
         this.openToolCalls(threadId).start(item.id, hasTerminal, turnId);
     }
 
-    private async updatePlan(event: TurnPlanUpdatedNotification): Promise<UpdateSessionEvent> {
+    private updatePlan(event: TurnPlanUpdatedNotification): UpdateSessionEvent {
         const plan: PlanEntry[] = event.plan.map(value => ({
                 status: value.status == "inProgress" ? "in_progress" : value.status,
                 content: value.step,
                 priority: "medium"
             })
         );
-        return {
-            sessionUpdate: "plan",
-            entries: plan,
-        }
+        return structuredPlanUpdate(plan, this.sessionState.clientCapabilities);
     }
 
     private async createErrorEvent(params: ErrorNotification): Promise<UpdateSessionEvent | null> {
@@ -1116,7 +1273,7 @@ export class CodexEventHandler {
                 const failure = params.willRetry
                     ? this.recordRetryWarning(params)
                     : this.recordSessionFailure(
-                        this.sessionFailureKind(params.error.codexErrorInfo),
+                        this.sessionFailureKind(params.error),
                         params.turnId,
                         "error",
                         params.error.message,
@@ -1143,13 +1300,12 @@ export class CodexEventHandler {
             // app-server guarantees willRetry=false interrupts this turn; the terminal failure is
             // returned once on PromptResponse._meta rather than duplicated as a session update.
             this.recordTypedSessionFailure(params);
+            if (isQuotaExceeded(error) && this.session.protocolVersion === 1) {
+                this.failure = this.quotaError(params.error, this.getTerminalSessionFailureMeta(params.turnId));
+            }
             return null;
         }
-        if (error === "usageLimitExceeded") {
-            this.failure = RequestError.internalError(
-                this.createTurnErrorData(params.error),
-            );
-        }
+        if (isQuotaExceeded(error)) this.failure = this.quotaError(params.error);
         if (this.failure !== null) {
             failuresShownAsMessages.add(this.failure);
         }
@@ -1157,7 +1313,7 @@ export class CodexEventHandler {
     }
 
     private recordTypedSessionFailure(params: ErrorNotification): void {
-        const kind = this.sessionFailureKind(params.error.codexErrorInfo);
+        const kind = this.sessionFailureKind(params.error);
         this.recordSessionFailure(kind, params.turnId, "error", params.error.message);
     }
 
@@ -1168,6 +1324,7 @@ export class CodexEventHandler {
         title: string,
         actionsOverride?: SessionFailureAction[],
         attributeToTurn = true,
+        details?: string,
     ): NonNullable<SessionState["sessionFailure"]> {
         const policy = SESSION_FAILURE_POLICY[kind];
         const scope = turnId ?? this.sessionState.sessionId;
@@ -1180,6 +1337,7 @@ export class CodexEventHandler {
             category: policy.category,
             severity,
             title: readableServiceErrorMessage(title),
+            ...(details === undefined ? {} : {details}),
             actions: actionsOverride ?? policy.actions,
         };
         this.failuresById.set(id, failure);
@@ -1196,7 +1354,7 @@ export class CodexEventHandler {
             return `${turnId}:error`;
         }
         this.allocatedFailureScopes.add(scope);
-        return `${scope}:error:${this.sessionFailureEpoch}:${this.nextNoticeId++}`;
+        return `${scope}:error:${this.sessionFailureIds.allocate()}`;
     }
 
     /**
@@ -1213,12 +1371,14 @@ export class CodexEventHandler {
         if (activeId === undefined || this.failuresById.get(activeId)?.severity !== "warning") return;
         this.activeFailureIdByScope.delete(turnId);
         if (this.sessionState.sessionFailure?.id === activeId) {
-            delete this.sessionState.sessionFailure;
+            void this.clearSessionFailure().catch(error => logger.error("Failed to clear session failure metadata", error));
         }
     }
 
     private recordRetryWarning(params: ErrorNotification, attributeToTurn = true): SessionFailure {
-        const kind = this.sessionFailureKind(params.error.codexErrorInfo);
+        const kind = this.sessionFailureKind(params.error);
+        // Codex puts the cause of the retry here, e.g. "idle timeout waiting for websocket".
+        const details = params.error.additionalDetails?.trim() || undefined;
         return this.recordSessionFailure(
             kind,
             params.turnId,
@@ -1226,6 +1386,7 @@ export class CodexEventHandler {
             params.error.message,
             [],
             attributeToTurn,
+            details,
         );
     }
 
@@ -1235,7 +1396,7 @@ export class CodexEventHandler {
             ? this.lastSessionNotice.failure
             : undefined;
         const id = previous?.id
-            ?? `${this.sessionState.sessionId}:notice:${this.sessionFailureEpoch}:${this.nextNoticeId++}`;
+            ?? `${this.sessionState.sessionId}:notice:${this.sessionFailureIds.allocate()}`;
         const notice: SessionFailure = {
             id,
             revision: nextSessionFailureRevision(previous, id),
@@ -1279,8 +1440,9 @@ export class CodexEventHandler {
         };
     }
 
-    private sessionFailureKind(error: CodexErrorInfo | null): CodexFailureKind {
+    private sessionFailureKind({message, codexErrorInfo: error}: ErrorNotification["error"]): CodexFailureKind {
         if (this.isAuthenticationRequiredError(error)) return "auth_required";
+        if (isWorkspaceRoutingUnavailableMessage(message)) return "transport_lost";
         if (this.getHttpStatusCode(error) === 429) return "rate_limited";
         if (typeof error === "string") {
             return Object.hasOwn(STRING_CODEX_ERROR_CATEGORIES, error)
@@ -1308,27 +1470,6 @@ export class CodexEventHandler {
         return typeof details.httpStatusCode === "number" ? details.httpStatusCode : null;
     }
 
-    private createTurnErrorData(error: ErrorNotification["error"]): {
-        message: string;
-        codexErrorInfo?: CodexErrorInfo;
-        additionalDetails?: string;
-    } {
-        const data: {
-            message: string;
-            codexErrorInfo?: CodexErrorInfo;
-            additionalDetails?: string;
-        } = {
-            message: error.additionalDetails ?? error.message,
-        };
-        if (error.codexErrorInfo !== null) {
-            data.codexErrorInfo = error.codexErrorInfo;
-        }
-        if (error.additionalDetails !== null) {
-            data.additionalDetails = error.additionalDetails;
-        }
-        return data;
-    }
-
     private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {
         if (params.threadId !== this.sessionState.sessionId) return;
         this.sessionState.promptTokenUsage.observe(params.turnId, params.tokenUsage.total, params.tokenUsage.last);
@@ -1339,45 +1480,24 @@ export class CodexEventHandler {
     }
 
     private createUsageUpdate(params: ThreadTokenUsageUpdatedNotification): UpdateSessionEvent | null {
-        let used: number | undefined;
-        let size: number | null;
         if (params.threadId === this.sessionState.sessionId) {
             this.handleTokenUsageUpdated(params);
-            used = this.sessionState.lastTokenUsage?.totalTokens;
-            size = this.sessionState.modelContextWindow;
-        } else if (this.subagents.isNativeSubagentThread(params.threadId)) {
-            // The usage of a native subagent belongs to its own session, where handleNotification routes the
-            // update. It must not change the usage of this session or its turn.
-            used = params.tokenUsage.last.totalTokens;
-            size = params.tokenUsage.modelContextWindow;
-        } else {
+        } else if (!this.subagents.isNativeSubagentThread(params.threadId)) {
             return null;
         }
-        if (used == null || size == null || size <= 0) {
-            return null;
-        }
-
+        // A child's update is routed to its own session and leaves the parent's counts alone.
+        const {last, modelContextWindow} = params.tokenUsage;
+        // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
+        if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
         return {
             sessionUpdate: "usage_update",
-            used,
-            size,
+            used: last.totalTokens,
+            size: modelContextWindow,
         };
     }
 
     private handleRateLimitsUpdated(params: AccountRateLimitsUpdatedNotification): void {
-        if (!this.sessionState.rateLimits) {
-            this.sessionState.rateLimits = new Map();
-        }
-        const limitId = params.rateLimits.limitId ?? "codex";
-        const existingEntry = this.sessionState.rateLimits.get(limitId);
-        const snapshot = existingEntry
-            ? mergeRateLimitSnapshot(existingEntry.snapshot, params.rateLimits)
-            : {...params.rateLimits, limitId};
-        this.sessionState.rateLimits.set(limitId, {
-            limitId: limitId,
-            limitName: snapshot.limitName ?? existingEntry?.limitName ?? limitId,
-            snapshot,
-        });
+        updateRateLimits(this.sessionState.rateLimits ??= new Map(), params.rateLimits);
     }
 
 }

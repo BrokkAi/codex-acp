@@ -10,6 +10,7 @@ function createTurn(id: string, status: "inProgress" | "completed" | "interrupte
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,
@@ -52,7 +53,7 @@ describe('_session/steering', () => {
         vi.clearAllMocks();
     });
 
-    it('reports injected when the input joins the active turn', async () => {
+    it.each([null, undefined, {steering: {idleBehavior: "promptRequired"}}])('reports injected when the input joins the active turn (metadata: %j)', async (_meta) => {
         const {mockFixture, sessionState, turnCompleted} = startActiveTurn();
         const turnSteerSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "turnSteer")
             .mockResolvedValue({turnId: "turn-id"});
@@ -68,6 +69,7 @@ describe('_session/steering', () => {
         await expect(mockFixture.getCodexAcpAgent().extMethod(SESSION_STEERING_METHOD, {
             sessionId: "session-id",
             prompt: [{type: "text", text: "also keep backward compatibility"}],
+            _meta,
         })).resolves.toEqual({outcome: "injected"});
 
         // Every steer mints a fresh `clientUserMessageId` (Codex-side param only; no ACP wire
@@ -113,6 +115,23 @@ describe('_session/steering', () => {
         await vi.waitFor(() => {
             expect(sessionState.currentTurnId).toBeNull();
         });
+    });
+
+    it('leaves idle input unconsumed when the host requests an owned prompt fallback', async () => {
+        const mockFixture = createCodexMockTestFixture();
+        const sessionState = createTestSessionState();
+        vi.spyOn(mockFixture.getCodexAcpAgent(), "getSessionState").mockReturnValue(sessionState);
+        const turnStartSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "turnStart");
+        const turnSteerSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "turnSteer");
+
+        await expect(mockFixture.getCodexAcpAgent().extMethod(SESSION_STEERING_METHOD, {
+            sessionId: "session-id",
+            prompt: [{type: "text", text: "host-owned follow-up"}],
+            _meta: {steering: {idleBehavior: "promptRequired"}},
+        })).resolves.toEqual({outcome: "promptRequired", reason: "noRunningTurn"});
+
+        expect(turnStartSpy).not.toHaveBeenCalled();
+        expect(turnSteerSpy).not.toHaveBeenCalled();
     });
 
     it('starts a new turn when Codex reports that the tracked turn is no longer active', async () => {
@@ -313,6 +332,28 @@ describe('_session/steering', () => {
         await expect(mockFixture.getCodexAcpAgent().extMethod(SESSION_STEERING_METHOD, {
             sessionId: "session-id",
         })).rejects.toThrow(RequestError);
+    });
+
+    it.each([
+        [],
+        false,
+        "invalid",
+        {steering: null},
+        {steering: []},
+        {steering: "invalid"},
+        {steering: {idleBehavior: null}},
+        {steering: {idleBehavior: "startDetachedTurn"}},
+    ])('rejects malformed steering metadata without starting or injecting a turn (%j)', async (_meta) => {
+        const mockFixture = createCodexMockTestFixture();
+        const turnStartSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "turnStart");
+        const turnSteerSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "turnSteer");
+        await expect(mockFixture.getCodexAcpAgent().extMethod(SESSION_STEERING_METHOD, {
+            sessionId: "session-id",
+            prompt: [{type: "text", text: "do not consume this"}],
+            _meta,
+        })).rejects.toThrow(RequestError);
+        expect(turnStartSpy).not.toHaveBeenCalled();
+        expect(turnSteerSpy).not.toHaveBeenCalled();
     });
 
     it('rejects image input when the model does not support it', async () => {

@@ -24,6 +24,7 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
     }
@@ -67,8 +68,16 @@
   },
   {
     "sessionUpdate": {
-      "title": "Hello",
-      "sessionUpdate": "session_info_update"
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
     }
   },
   {
@@ -78,6 +87,7 @@
         "message": "The current provider can't read this thread's earlier reasoning, which another provider or account encrypted. This happens after the provider changes in a thread. Switch back to the previous provider or start a new thread."
       },
       "stopReason": "error",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,

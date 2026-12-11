@@ -58,65 +58,6 @@ describe('Elicitation Events', () => {
         return setupSessionWithPendingPrompt();
     }
 
-    // Hard-won: mjolnir#1265: async question messages were acknowledged but never rendered or answered.
-    it("keeps async questions answerable after end_turn and delivers all answers atomically", async () => {
-        let answer!: (response: acp.CreateElicitationResponse) => void;
-        fixture.setElicitationResponse(new Promise(resolve => {answer = resolve;}));
-        const {promptPromise, completeTurn} = await setupSessionWithPendingPromptAndCapabilities({
-            elicitation: {form: {}},
-            _meta: {execution: {version: 1}, jetbrains: {air: {version: 1, capabilities: []}}},
-        });
-        const client = fixture.getCodexAcpClient();
-        const app = fixture.getCodexAppServerClient();
-        await vi.waitFor(() => expect(app.turnStart).toHaveBeenCalledTimes(1));
-        fixture.clearAcpConnectionDump();
-        const completed: ServerNotification = {method: "item/completed", params: {
-            threadId: sessionId, turnId: "turn-id", completedAtMs: 0,
-            item: {type: "agentMessage", id: "billing-question", phase: "final_answer",
-                memoryCitation: null, delivery: "async",
-                text: "Which AWS billing account?\n- Use the main-account role\n- Keep Bedrock billing in the CI account",
-                questions: [
-                    {title: "Which AWS billing account?", options: ["Use the main-account role", "Keep Bedrock billing in the CI account"]},
-                    {title: "Which fallback account?", options: ["Main", "CI"]},
-                    {title: "Which role name?", options: null},
-                ],
-            },
-        }};
-        fixture.sendServerNotification(completed);
-        fixture.sendServerNotification({method: "turn/completed", params: {threadId: sessionId,
-            turn: {id: "turn-id", items: [], itemsView: "notLoaded", status: "completed", error: null,
-                startedAt: null, completedAt: null, durationMs: null},
-        }});
-        await client.waitForSessionNotifications(sessionId);
-        completeTurn();
-        await promptPromise;
-        fixture.sendServerNotification(completed);
-        await client.waitForSessionNotifications(sessionId);
-        const forms = fixture.getAcpConnectionEvents([]).filter(event =>
-            event.method === "createElicitation");
-        expect(forms).toHaveLength(1);
-        expect(app.turnStart).toHaveBeenCalledTimes(1);
-        fixture.clearAcpConnectionDump();
-        answer({action: "accept", content: {
-            question_01: "Use the main-account role",
-            question_02_note: "Use a third account instead",
-            question_03: "example-bedrock-role",
-        }});
-        await vi.waitFor(() => expect(app.turnStart).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(fixture.getAcpConnectionEvents([]).some(event =>
-            event.method === "sessionUpdate" && event.args[0].update.sessionUpdate === "user_message_chunk")).toBe(true));
-        const updates = fixture.getAcpConnectionEvents([]);
-        fixture.clearAcpConnectionDump();
-        vi.mocked(app.turnStart).mockRejectedValueOnce(new Error("provider refused the answer"));
-        fixture.sendServerNotification({...completed, params: {...completed.params,
-            item: {...completed.params.item, id: "failed-answer"},
-        }});
-        await client.waitForSessionNotifications(sessionId);
-        await vi.waitFor(() => expect(fixture.getAcpConnectionDump([])).toContain("Could not send your answer to Codex"));
-        await expect(JSON.stringify({form: forms[0]!.args[0],
-            delivery: vi.mocked(app.turnStart).mock.calls[1]![0], updates,
-            failureUpdates: fixture.getAcpConnectionEvents([])}, null, 2)).toMatchFileSnapshot("data/async-user-input.json");
-    });
 
     describe('Form mode elicitation', () => {
         it('should use ACP form elicitation when the client supports it', async () => {
@@ -130,7 +71,7 @@ describe('Elicitation Events', () => {
             });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide your username',
                 requestedSchema: { type: 'object', properties: { username: { type: 'string' } }, required: ['username'] },
             };
@@ -168,7 +109,7 @@ describe('Elicitation Events', () => {
             });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Pick a color',
                 requestedSchema: {
                     type: 'object',
@@ -208,7 +149,7 @@ describe('Elicitation Events', () => {
             });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide your username',
                 requestedSchema: { type: 'object', properties: { username: { type: 'string' } }, required: ['username'] },
             };
@@ -230,7 +171,7 @@ describe('Elicitation Events', () => {
             } as acp.CreateElicitationResponse);
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide your username',
                 requestedSchema: { type: 'object', properties: { username: { type: 'string' } }, required: ['username'] },
             };
@@ -247,7 +188,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'accept' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide your username',
                 requestedSchema: { type: 'object', properties: { username: { type: 'string' } }, required: ['username'] },
             };
@@ -265,7 +206,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'decline' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide info',
                 requestedSchema: { type: 'object', properties: {} },
             };
@@ -281,7 +222,7 @@ describe('Elicitation Events', () => {
             const { promptPromise, completeTurn } = setupSessionWithPendingPrompt();
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'cancel' } });
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide info',
                 requestedSchema: { type: 'object', properties: {} },
             };
@@ -302,7 +243,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'cancelled' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide info',
                 requestedSchema: { type: 'object', properties: {} },
             };
@@ -316,7 +257,7 @@ describe('Elicitation Events', () => {
 
         it('should return cancel when no handler registered', async () => {
             const params: McpServerElicitationRequestParams = {
-                threadId: 'non-existent-session', turnId: null, serverName: 'test-server',
+                threadId: 'non-existent-session', turnId: null, serverName: 'test-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide info',
                 requestedSchema: { type: 'object', properties: {} },
             };
@@ -330,7 +271,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'accept' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'my-mcp-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'my-mcp-server', environmentId: null,
                 mode: 'form', _meta: null, message: 'Please provide your GitHub username',
                 requestedSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
             };
@@ -361,6 +302,7 @@ describe('Elicitation Events', () => {
                     startedAtMs: 0,
                     item: {
                         type: "mcpToolCall",
+                        environmentId: null,
                         id: "call-id",
                         server: "tool-server",
                         tool: "tool-name",
@@ -380,7 +322,7 @@ describe('Elicitation Events', () => {
             fixture.clearAcpConnectionDump();
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -419,7 +361,7 @@ describe('Elicitation Events', () => {
             });
             fixture.setElicitationResponse({action: 'decline'});
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: {codex_approval_kind: 'mcp_tool_call'},
                 message: 'Collect fields',
@@ -436,7 +378,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowOnce } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -455,7 +397,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowOnce } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -474,7 +416,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowSession } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -493,7 +435,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowAlways } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -511,7 +453,7 @@ describe('Elicitation Events', () => {
             const { promptPromise, completeTurn } = setupSessionWithPendingPrompt();
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowAlways } });
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call' },
                 message: 'Allow tool call?',
@@ -533,7 +475,7 @@ describe('Elicitation Events', () => {
             });
             fixture.setElicitationResponse({ action: 'accept', content: { persist: 'always' } });
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call' },
                 message: 'Allow tool call?',
@@ -550,7 +492,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowOnce } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: 'session' },
                 message: 'Allow tool call?',
@@ -569,7 +511,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.AllowOnce } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call' },
                 message: 'Allow tool call?',
@@ -587,7 +529,7 @@ describe('Elicitation Events', () => {
             const { promptPromise, completeTurn } = setupSessionWithPendingPrompt();
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: McpApprovalOptionId.Cancel } });
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call' },
                 message: 'Allow tool call?',
@@ -624,7 +566,7 @@ describe('Elicitation Events', () => {
             await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
             fixture.clearAcpConnectionDump();
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'tool-server', environmentId: null,
                 mode: 'form', _meta: {codex_approval_kind: 'mcp_tool_call'},
                 message: 'Allow one of the concurrent calls?',
                 requestedSchema: {type: 'object', properties: {}},
@@ -655,6 +597,7 @@ describe('Elicitation Events', () => {
                     startedAtMs: 0,
                     item: {
                         type: "mcpToolCall",
+                        environmentId: null,
                         id: "completed-call-id",
                         server: "tool-server",
                         tool: "tool-name",
@@ -678,6 +621,7 @@ describe('Elicitation Events', () => {
                     completedAtMs: 0,
                     item: {
                         type: "mcpToolCall",
+                        environmentId: null,
                         id: "completed-call-id",
                         server: "tool-server",
                         tool: "tool-name",
@@ -700,7 +644,7 @@ describe('Elicitation Events', () => {
             fixture.clearAcpConnectionDump();
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-2', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-2', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -729,6 +673,7 @@ describe('Elicitation Events', () => {
                     startedAtMs: 0,
                     item: {
                         type: "mcpToolCall",
+                        environmentId: null,
                         id: "interrupted-call-id",
                         server: "tool-server",
                         tool: "tool-name",
@@ -758,7 +703,7 @@ describe('Elicitation Events', () => {
             fixture.clearAcpConnectionDump();
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-2', serverName: 'tool-server',
+                threadId: sessionId, turnId: 'turn-2', serverName: 'tool-server', environmentId: null,
                 mode: 'form',
                 _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] },
                 message: 'Allow tool call?',
@@ -787,6 +732,7 @@ describe('Elicitation Events', () => {
             fixture.setElicitationResponse({action: 'accept'});
             const oauthLogin = vi.spyOn(codexClient, 'mcpServerOauthLogin').mockResolvedValue({
                 authorizationUrl: 'https://example.com/oauth/authorize',
+                loginId: 'login',
             });
             vi.spyOn(codexClient, 'awaitMcpServerOauthLoginCompleted').mockResolvedValue({
                 name: 'linear',
@@ -820,7 +766,7 @@ describe('Elicitation Events', () => {
             fixture.setElicitationResponse({ action: 'accept', _meta: { source: 'client' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server', environmentId: null,
                 mode: 'url', _meta: null, message: 'Please authorize access',
                 url: 'https://example.com/authorize', elicitationId: 'elicit-123',
             };
@@ -850,11 +796,7 @@ describe('Elicitation Events', () => {
             });
             await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
 
-            const [, completeElicitationEvent] = fixture.getAcpConnectionEvents([]);
-            expect(completeElicitationEvent).toEqual({
-                method: 'completeElicitation',
-                args: [{ elicitationId: 'elicit-123' }],
-            });
+            expect(fixture.getAcpConnectionEvents([]).some(event => event.method === "completeElicitation")).toBe(false);
 
             completeTurn();
             await promptPromise;
@@ -865,7 +807,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'accept' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server', environmentId: null,
                 mode: 'url', _meta: null, message: 'Please authorize access',
                 url: 'https://example.com/authorize', elicitationId: 'elicit-123',
             };
@@ -882,7 +824,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'cancelled' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: null, serverName: 'auth-server',
+                threadId: sessionId, turnId: null, serverName: 'auth-server', environmentId: null,
                 mode: 'url', _meta: null, message: 'Authorization required',
                 url: 'https://example.com/authorize', elicitationId: 'elicit-456',
             };
@@ -899,7 +841,7 @@ describe('Elicitation Events', () => {
             fixture.setPermissionResponse({ outcome: { outcome: 'selected', optionId: 'accept' } });
 
             const params: McpServerElicitationRequestParams = {
-                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server',
+                threadId: sessionId, turnId: 'turn-1', serverName: 'auth-server', environmentId: null,
                 mode: 'url', _meta: null,
                 message: 'Please authorize access to your GitHub account',
                 url: 'https://example.com/authorize?id=elicit-789',

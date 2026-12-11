@@ -5,6 +5,7 @@
       "terminalId": "command",
       "command": "sleep 12",
       "cwd": "/workspace",
+      "_meta": null,
       "sessionUpdate": "terminal_update"
     }
   },
@@ -12,6 +13,7 @@
     "sessionId": "thread-1:subagent:worker",
     "update": {
       "toolCallId": "command",
+      "name": null,
       "title": "sleep 12",
       "kind": "execute",
       "status": "completed",
@@ -21,10 +23,14 @@
           "type": "terminal"
         }
       ],
+      "locations": null,
       "rawInput": {
         "command": "sleep 12",
         "cwd": "/workspace"
       },
+      "rawOutput": null,
+      "capabilities": null,
+      "_meta": null,
       "sessionUpdate": "tool_call_update"
     }
   },
@@ -47,6 +53,7 @@
     "update": {
       "messageId": "saved",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -64,8 +71,21 @@
   {
     "sessionId": "thread-1:subagent:worker",
     "update": {
-      "stopReason": "end_turn",
-      "state": "idle",
+      "sessionUpdate": "replay_complete"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "title": null,
+      "sessionUpdate": "session_info_update"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "background": [],
+      "state": "running",
       "sessionUpdate": "state_update"
     }
   },
@@ -84,6 +104,7 @@
     "sessionId": "thread-1:subagent:worker",
     "update": {
       "stopReason": "end_turn",
+      "background": [],
       "state": "idle",
       "sessionUpdate": "state_update"
     }

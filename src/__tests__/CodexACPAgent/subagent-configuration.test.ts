@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {ReasoningEffort, ServerNotification} from "../../app-server";
 import type {ThreadSettings} from "../../app-server/v2";
 import {
-    agentMessageDelta, connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnStarted, type PromptSession,
+    agentMessageDelta, connectSession, createThread, createTurn, cwd, itemCompleted, itemStarted, sessionId, turnStarted, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -24,6 +24,11 @@ function configurations(h: PromptSession) {
     return h.scopedUpdates.flatMap(entry => entry.sessionId === childId && entry.update.sessionUpdate === "config_option_update"
         ? [entry.update as {sessionUpdate: "config_option_update"; configOptions: Option[]}] : []);
 }
+function directories(h: PromptSession) {
+    return h.scopedUpdates.flatMap(entry => entry.update.sessionUpdate === "subagent_update"
+        && entry.update.sessionId === childId && "cwd" in entry.update
+        ? [{parent: entry.sessionId, ...(entry.update as {cwd: string | null; additionalDirectories?: string[] | null})}] : []);
+}
 async function flush(h: PromptSession) { await h.waitForNotifications(); await h.request("session/list", {}); }
 
 describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version => {
@@ -34,12 +39,13 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
     });
     async function connect() { h = await connectSession(version, {v1ClientCapabilities: {subagents: {}}}); }
     function readback(model: string | null, effort: ReasoningEffort | null, options: {
-        parent?: string | null; unloaded?: boolean; id?: string;
+        parent?: string | null; unloaded?: boolean; id?: string; cwd?: string;
     } = {}) {
         h.setCodexResponse("thread/read", async params => {
             const id = (params as {threadId: string}).threadId;
             return {thread: {...createThread(), id: id === worker ? options.id ?? id : id,
                 parentThreadId: id === worker ? options.parent === undefined ? sessionId : options.parent : null,
+                cwd: id === worker ? options.cwd ?? cwd : cwd,
                 model: id === worker ? model : null, reasoningEffort: id === worker ? effort : null,
                 status: id === worker && options.unloaded ? {type: "notLoaded"} : {type: "idle"}, turns: []}};
         });
@@ -48,6 +54,79 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
     });
     const optionIds = () => configurations(h).at(-1)?.configOptions.map(option => option.configId ?? option.id);
+
+    it("reports a verified worktree directory without copying the parent's additional roots", async () => {
+        await connect();
+        h.agent.getSessionState(sessionId).additionalDirectories = ["/parent-extra"];
+        readback(null, null, {cwd: "/worktrees/worker"});
+        h.emit(activity());
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/worker"));
+        expect(directories(h)).toEqual([{parent: sessionId, sessionUpdate: "subagent_update",
+            sessionId: childId, cwd: "/worktrees/worker"}]);
+        expect(h.scopedUpdates.every(entry => !("additionalDirectories" in entry.update))).toBe(true);
+        expect(configurations(h)).toEqual([]);
+    });
+
+    it.each(["relative", "C:relative", ""])("does not report a non-absolute native directory: %j", async nativeCwd => {
+        await connect();
+        readback(null, null, {cwd: nativeCwd});
+        h.emit(activity());
+        await flush(h);
+        expect(directories(h)).toEqual([]);
+    });
+
+    it("reports current placement after replay without first asserting parent inheritance", async () => {
+        await connect();
+        readback(null, null, {cwd: "/worktrees/before"});
+        h.emit(activity());
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/before"));
+        const start = directories(h).length;
+        readback(null, null, {cwd: "/worktrees/after"});
+        await load();
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/after"));
+        expect(directories(h).slice(start).map(update => update.cwd)).toEqual(["/worktrees/after"]);
+    });
+
+    it("does not clear a retained directory when replay cannot verify current placement", async () => {
+        await connect();
+        readback(null, null, {cwd: "/worktrees/worker"});
+        h.emit(activity());
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/worker"));
+        const start = directories(h).length;
+        readback(null, null, {unloaded: true});
+        await load();
+        await flush(h);
+        expect(directories(h).slice(start)).toEqual([]);
+        h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="file.ts"}', "next-turn", "after-resume")));
+        await flush(h);
+        expect(h.scopedUpdates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+            && entry.update.messageId === "after-resume")?.update).toMatchObject({content: {text: "[file.ts](/worktrees/worker/file.ts)"}});
+    });
+
+    it("publishes a nested child's directory on its immediate parent", async () => {
+        await connect();
+        readback(null, null, {parent: "coordinator", cwd: "/worktrees/nested"});
+        h.emit(activity(null, null, "/root/coordinator/worker"));
+        h.emit(itemStarted({type: "subAgentActivity", id: "coordinator", kind: "started", agentThreadId: "coordinator",
+            agentPath: "/root/coordinator", model: null, reasoningEffort: null}));
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/nested"));
+        expect(directories(h).at(-1)?.parent).toBe(`${sessionId}:subagent:coordinator`);
+    });
+
+    it("resolves a whole child message in its immediate parent's directory when the child has no override", async () => {
+        await connect();
+        readback(null, null, {unloaded: true});
+        h.emit(itemStarted({type: "subAgentActivity", id: "coordinator", kind: "started", agentThreadId: "coordinator",
+            agentPath: "/root/coordinator", model: null, reasoningEffort: null}));
+        h.emit({method: "thread/settings/updated", params: {threadId: "coordinator",
+            threadSettings: {...settings("parent-model", null), cwd: "/coordinator"}}});
+        h.emit(activity(null, null, "/root/coordinator/worker"));
+        h.emit(onWorker(itemCompleted({type: "agentMessage", id: "file", text: ':codex-file-citation{path="file.ts"}',
+            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null})));
+        await flush(h);
+        expect(h.scopedUpdates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+            && entry.update.messageId === "file")?.update).toMatchObject({content: {text: "[file.ts](/coordinator/file.ts)"}});
+    });
 
     it("publishes complete singleton snapshots from child observations, clears unset effort, and grants no controls", async () => {
         await connect();
@@ -67,7 +146,7 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         const configuration = h.scopedUpdates.findIndex(entry => entry.sessionId === childId && entry.update.sessionUpdate === "config_option_update");
         expect(configuration).toBeGreaterThan(announcement);
         await expect(h.request("session/set_config_option", {sessionId: childId, configId: "model", value: "child-beta",
-            ...(version === 2 ? {type: "id"} : {})})).rejects.toMatchObject({code: -32600});
+            ...(version === 2 ? {type: "id"} : {})})).rejects.toMatchObject({code: -32602});
         expect(h.agent.getSessionState(sessionId).currentModelId).toBe(parent);
         await expect(JSON.stringify(configurations(h), null, 2)).toMatchFileSnapshot(`data/child-configuration-v${version}.json`);
     });
@@ -110,7 +189,9 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         readback(null, null);
         h.emit(activity("activity-model", "high", "/root/coordinator/worker"));
         h.emit({method: "thread/settings/updated", params: {threadId: worker, threadSettings: settings("older", "medium")}});
-        h.emit({method: "thread/settings/updated", params: {threadId: worker, threadSettings: settings("latest", "low")}});
+        h.emit({method: "thread/settings/updated", params: {threadId: worker,
+            threadSettings: {...settings("latest", "low"), cwd: "/nested/worktree"}}});
+        h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="file.ts"}', "child-turn", "nested-file")));
         await flush(h);
         expect(configurations(h)).toEqual([]);
         h.emit(itemStarted({type: "subAgentActivity", id: "coordinator", kind: "started", agentThreadId: "coordinator",
@@ -122,6 +203,13 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         await flush(h);
         expect(configurations(h)).toHaveLength(1);
         expect(configurations(h)[0]!.configOptions.map(option => option.currentValue)).toEqual(["latest", "low"]);
+        expect(directories(h).map(update => update.cwd)).toEqual(["/nested/worktree"]);
+        const directory = h.scopedUpdates.findIndex(entry => entry.update.sessionUpdate === "subagent_update"
+            && entry.update.cwd === "/nested/worktree");
+        const citation = h.scopedUpdates.findIndex(entry => entry.sessionId === childId
+            && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "nested-file");
+        expect(citation).toBeGreaterThan(directory);
+        expect(h.scopedUpdates[citation]?.update).toMatchObject({content: {type: "text", text: "[file.ts](/nested/worktree/file.ts)"}});
     });
 
     it.each([false, true])("refreshes configuration after the complete replay response (values change: %s)", async change => {
@@ -176,21 +264,33 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         h.setCodexResponse("thread/read", async () => {
             await held;
             returned = true;
-            return {thread: {...createThread(), id: worker, parentThreadId: sessionId, model: "late-old-model", reasoningEffort: "high"}};
+            return {thread: {...createThread(), id: worker, parentThreadId: sessionId, model: "late-old-model",
+                reasoningEffort: "high", cwd: "/late-old-cwd"}};
         });
         try {
             h.emit(activity());
+            h.emit({method: "thread/started", params: {thread: {...createThread(), id: worker, parentThreadId: sessionId,
+                cwd: "/started/worktree"}}});
             h.emit(onWorker(turnStarted("child-turn")));
-            h.emit(onWorker(agentMessageDelta("Not blocked", "child-turn", "flowing")));
-            await vi.waitFor(() => expect(h.scopedUpdates.some(entry => entry.sessionId === childId
-                && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "flowing")).toBe(true));
-            h.emit({method: "thread/settings/updated", params: {threadId: worker, threadSettings: settings("newer", "low")}});
+            h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="first.ts"}', "child-turn", "flowing")));
+            await vi.waitFor(() => expect(h.scopedUpdates.find(entry => entry.sessionId === childId
+                && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "flowing")?.update)
+                .toMatchObject({content: {type: "text", text: "[first.ts](/started/worktree/first.ts)"}}));
+            expect(directories(h).map(update => update.cwd)).toEqual(["/started/worktree"]);
+            h.emit({method: "thread/settings/updated", params: {threadId: worker,
+                threadSettings: {...settings("newer", "low"), cwd: "/current-cwd"}}});
             await vi.waitFor(() => expect(configurations(h)).toHaveLength(1));
+            h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="next.ts"}', "child-turn", "flowing")));
+            await flush(h);
+            expect(h.scopedUpdates.filter(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+                && entry.update.messageId === "flowing").at(-1)?.update).toMatchObject({content: {text: "[next.ts](/current-cwd/next.ts)"}});
         } finally { release(); }
         await vi.waitFor(() => expect(returned).toBe(true));
         await flush(h);
         expect(configurations(h)).toHaveLength(1);
         expect(configurations(h)[0]!.configOptions.map(option => option.currentValue)).toEqual(["newer", "low"]);
+        expect(directories(h).at(-1)?.cwd).toBe("/current-cwd");
+        expect(directories(h).some(update => update.cwd === "/late-old-cwd")).toBe(false);
     });
 
     it.each(["unload", "close"] as const)("drops a pending read after %s", async ending => {
@@ -215,6 +315,7 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         await vi.waitFor(() => expect(returned).toBe(true));
         await flush(h);
         expect(configurations(h)).toEqual([]);
+        expect(directories(h)).toEqual([]);
     });
 
     it("does not apply an earlier attachment's readback after a later resume confirms new values", async () => {
@@ -245,7 +346,7 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         expect(configurations(h)[0]!.configOptions.map(option => option.currentValue)).toEqual(["new-attachment", "low"]);
     });
 
-    it.skipIf(version !== 2)("waits for every response in a replay batch before refreshing current options", async () => {
+    it.skipIf(version !== 2)("refreshes current options after replay without waiting for unrelated requests", async () => {
         await connect();
         readback("before", "high");
         h.emit(activity());
@@ -254,29 +355,21 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         let release!: () => void;
         const held = new Promise<void>(resolve => { release = resolve; });
         vi.spyOn(h.agent, "listSessions").mockImplementationOnce(async () => { await held; return {sessions: []}; });
-        const resume = vi.spyOn(h.agent, "resumeSessionV2");
         const start = h.wireMessages.length;
-        const pending = h.requestBatch([
-            {method: "session/resume", params: {sessionId, cwd, replayFrom: {type: "start"}}},
-            {method: "session/list", params: {}},
-        ]);
+        const pending = h.request("session/list", {});
         void pending.catch(() => {});
         try {
-            await vi.waitFor(() => expect(resume.mock.results).toHaveLength(1));
-            await resume.mock.results[0]!.value;
-            await flush(h);
-            expect(configurations(h)).toHaveLength(1);
-            expect(h.wireMessages.slice(start).some(Array.isArray)).toBe(false);
+            await load();
+            await vi.waitFor(() => expect(configurations(h)).toHaveLength(2));
         } finally { release(); }
         await pending;
-        await vi.waitFor(() => expect(configurations(h)).toHaveLength(2));
         const frames = h.wireMessages.slice(start);
-        const batch = frames.findIndex(Array.isArray);
-        const configuration = frames.findIndex(frame => !Array.isArray(frame) && "method" in frame
+        const response = frames.findIndex(frame => "result" in frame);
+        const configuration = frames.findIndex(frame => "method" in frame
             && frame.method === "session/update" && (frame.params as {sessionId: string}).sessionId === childId
             && (frame.params as {update: {sessionUpdate: string}}).update.sessionUpdate === "config_option_update");
-        expect(batch).toBeGreaterThanOrEqual(0);
-        expect(configuration).toBeGreaterThan(batch);
+        expect(response).toBeGreaterThanOrEqual(0);
+        expect(configuration).toBeGreaterThan(response);
     });
 
     it.each(["unloaded", "foreign-parent", "wrong-id"] as const)("does not confirm readback for %s", async reason => {
@@ -286,6 +379,7 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         h.emit(activity());
         await flush(h);
         expect(configurations(h)).toEqual([]);
+        expect(directories(h)).toEqual([]);
     });
 
     it("keeps replayed configuration historical and ignores foreign runtime starts", async () => {
@@ -302,12 +396,14 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         const start = h.wireMessages.length;
         await load();
         await flush(h);
-        expect(configurations(h)).toHaveLength(1);
-        const boundary = configurations(h).length;
         h.emit({method: "thread/started", params: {thread: {...createThread(), id: worker, parentThreadId: "other-root",
             model: "foreign-current-model", reasoningEffort: "low"}}});
         await flush(h);
-        expect(configurations(h)).toHaveLength(boundary);
+        if (version === 2) {
+            expect(configurations(h)).toEqual([]);
+            return;
+        }
+        expect(configurations(h)).toHaveLength(1);
         expect(configurations(h)[0]!.configOptions.map(option => option.currentValue)).toEqual(["historical-model", "high"]);
         const frames = h.wireMessages.slice(start).flatMap(frame => Array.isArray(frame) ? frame : [frame]);
         const response = frames.findIndex(frame => "result" in frame && frame.result !== null

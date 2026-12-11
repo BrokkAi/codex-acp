@@ -7,14 +7,32 @@ type Activity = "idle" | "running" | "requires_action" | "unknown";
 export class AcpV2ForegroundState {
     private activity: Activity;
     private readonly items = new Set<string>();
-    private readonly actions = new Map<symbol, string | undefined>();
+    private readonly actions = new Map<AbortController, string | undefined>();
     private sending: Promise<void> = Promise.resolve();
+    private disposed = false;
 
     constructor(
         private readonly notify: (state: acpV2.StateUpdate) => Promise<void>,
         running: boolean | "unknown" = false,
+        private readonly background?: () => acpV2.BackgroundWork[] | null,
     ) {
         this.activity = running === "unknown" ? "unknown" : running ? "running" : "idle";
+    }
+
+    get isIdle(): boolean { return this.activity === "idle"; }
+
+    /** Current state, without replaying a prior stop reason or turn usage. */
+    current(): acpV2.StateUpdate {
+        return this.withBackground(this.snapshotState());
+    }
+
+    private snapshotState(): acpV2.StateUpdate {
+        switch (this.activity) {
+            case "idle": return {state: "idle"};
+            case "running": return {state: "running"};
+            case "requires_action": return {state: "requires_action"};
+            case "unknown": return {state: "unknown"};
+        }
     }
 
     async update(state: acpV2.StateUpdate): Promise<void> {
@@ -36,17 +54,9 @@ export class AcpV2ForegroundState {
     }
 
     /** Snapshots never repeat completion usage or failure metadata. */
-    snapshot(): Promise<void> {
-        switch (this.activity) {
-            case "idle":
-                return this.publish({state: "idle"});
-            case "running":
-                return this.publish({state: "running"});
-            case "requires_action":
-                return this.publish({state: "requires_action"});
-            case "unknown":
-                return this.publish({state: "unknown"});
-        }
+    snapshot(skipIdle = false): Promise<void> {
+        if (skipIdle && this.isIdle && !this.background?.()?.length) return this.sending;
+        return this.publish(this.snapshotState());
     }
 
     async startItem(itemId: string): Promise<void> {
@@ -60,22 +70,36 @@ export class AcpV2ForegroundState {
         if (this.activity !== "idle" && this.actions.size > 0) await this.reportActionState();
     }
 
-    async withUserAction<T>(itemId: string | undefined, request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-        if (signal?.aborted) return request();
-        const action = Symbol();
+    async withUserAction<T>(itemId: string | undefined, request: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+        if (signal?.aborted) return request(signal);
+        const action = new AbortController();
+        const lifetime = signal ? AbortSignal.any([signal, action.signal]) : action.signal;
         this.actions.set(action, itemId);
         // The caller only registers actions that belong to active foreground work.
         if (this.activity === "idle") this.activity = "running";
         try {
             await this.reportActionStateSafely();
-            return await request();
+            return await request(lifetime);
         } finally {
             // An idle boundary invalidates old waits, even if a new turn has already started.
-            if (this.actions.delete(action) && !signal?.aborted) await this.reportActionStateSafely();
+            if (this.actions.delete(action) && !lifetime.aborted) await this.reportActionStateSafely();
         }
     }
 
+    cancelActions(): void {
+        for (const action of this.actions.keys()) action.abort();
+    }
+
+    /** A fresh observation can replace unknown without overwriting a live requires_action snapshot. */
+    restore(running: boolean | "unknown"): boolean {
+        const previous = this.activity;
+        if (running === "unknown") this.invalidate();
+        else if (this.activity === "unknown") this.activity = running ? "running" : "idle";
+        return this.activity !== previous;
+    }
+
     dispose(): void {
+        this.disposed = true;
         this.activity = "idle";
         this.items.clear();
         this.actions.clear();
@@ -105,11 +129,15 @@ export class AcpV2ForegroundState {
     }
 
     private publish(state: acpV2.StateUpdate): Promise<void> {
-        return this.serializePublication(() => this.notify(state));
+        return this.serializePublication(() => this.notify(this.withBackground(state)));
+    }
+
+    private withBackground(state: acpV2.StateUpdate): acpV2.StateUpdate {
+        return this.background === undefined ? state : {...state, background: this.background()};
     }
 
     serializePublication(publish: () => Promise<void>): Promise<void> {
-        const sent = this.sending.then(publish);
+        const sent = this.sending.then(() => this.disposed ? undefined : publish());
         this.sending = sent.catch(() => {});
         return sent;
     }

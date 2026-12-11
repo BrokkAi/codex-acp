@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {expect, it} from "vitest";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
-import {prepareCodexHookConfig} from "../../CodexHookConfig";
+import {prepareCodexStartupConfig} from "../../CodexConfigOverride";
 import {listCodexHooks} from "../../CodexHookTrust";
 import {startCodexConnection} from "../../CodexJsonRpcConnection";
 import {CodexAppServerSupervisor} from "../../app-server-recovery/CodexAppServerSupervisor";
@@ -26,7 +26,7 @@ describeIntegration("integration: caller-trusted startup hooks", () => {
         const command = "mj worker mailbox-hook --socket /unused/control.sock --event PostToolUse";
         const identity = {event_name: "post_tool_use", hooks: [{type: "command", command, timeout: 20, async: false}]};
         const trustedHash = `sha256:${createHash("sha256").update(JSON.stringify(canonical(identity))).digest("hex")}`;
-        const prepared = prepareCodexHookConfig({hooks: {
+        const prepared = prepareCodexStartupConfig({hooks: {
             PostToolUse: [{hooks: [{type: "command", command, timeout: 20}]}, {hooks: [{type: "command", command: "echo untrusted"}]}],
             state: {"/<session-flags>/config.toml:post_tool_use:0:0": {enabled: true, trusted_hash: trustedHash}},
         }});

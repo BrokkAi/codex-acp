@@ -1,14 +1,15 @@
 /**
  * The AIR `sessionIndex` extension as `CodexAcpServer` serves it: the session list, `_session/rename`,
- * `_session/archive`, `_session/unarchive`, `session/delete` and `_session/list/subscribe`. Nothing here runs
- * for a client that does not declare `sessionIndex`. See `SessionIndex.ts` and `docs/air-extensions.md`.
+ * `_session/archive`, `_session/unarchive`, `session/delete` and `_session/list/subscribe`.
+ * `session/set_title` shares its title writer without requiring AIR capabilities.
+ * See `SessionIndex.ts` and `docs/air-extensions.md`.
  */
 
 import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection} from "./ACPSessionConnection";
-import {clientSupportsAirCapability, withAirMeta} from "./AirExtension";
+import {clientSupportsAirCapability, publishAirSessionMetadata, withAirMeta} from "./AirExtension";
 import type {ServerNotification} from "./app-server";
 import type {CodexAcpClient} from "./CodexAcpClient";
 import type {SessionState} from "./CodexAcpServer";
@@ -20,6 +21,7 @@ import {
     AIR_ARCHIVED_KEY,
     AIR_SESSION_ARCHIVE_KEY,
     AIR_SESSION_BATCH_GET_KEY,
+    AIR_SESSION_TRANSCRIPT_TEXT_KEY,
     AIR_SESSION_INDEX_KEY,
     AIR_SESSION_LIST_SUBSCRIBE_KEY,
     AIR_SESSION_RENAME_KEY,
@@ -49,6 +51,8 @@ import {SessionListSubscriptions, type SessionListSubscriptionTimings, type Thre
 import {SessionWriteQueue} from "./SessionWriteQueue";
 import type {SerializeTitleWrite} from "./TitleGenerator";
 import {readSessionBatchMetadata} from "./SessionBatchGet";
+import {readTranscriptText, transcriptTextOptions} from "./SessionTranscriptText";
+import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 
 /** What the session index needs from `CodexAcpServer`. */
 export interface SessionIndexHost {
@@ -70,6 +74,7 @@ type SessionPage = {sessions: acp.SessionInfo[], nextCursor: string | null};
 export class SessionIndexService {
     /** The client declared the AIR `sessionIndex` capability. */
     enabled = false;
+    private transcriptTextEnabled = false;
     private readonly activity: SessionIndexActivity;
     private readonly writes = new SessionWriteQueue();
     private readonly titles: SessionIndexTitles;
@@ -108,6 +113,7 @@ export class SessionIndexService {
     /** Reads the client capabilities of `initialize`. */
     configure(clientCapabilities: acp.ClientCapabilities | undefined): void {
         this.enabled = clientSupportsAirCapability(clientCapabilities, AIR_SESSION_INDEX_KEY);
+        this.transcriptTextEnabled = this.enabled && clientSupportsAirCapability(clientCapabilities, AIR_SESSION_TRANSCRIPT_TEXT_KEY);
     }
 
     /**
@@ -117,7 +123,7 @@ export class SessionIndexService {
      */
     agentCapabilities(): string[] {
         return this.enabled
-            ? [AIR_SESSION_INDEX_KEY, AIR_SESSION_BATCH_GET_KEY, AIR_SESSION_ARCHIVE_KEY, AIR_SESSION_RENAME_KEY, AIR_SESSION_LIST_SUBSCRIBE_KEY, AIR_SESSION_WORKTREES_KEY]
+            ? [AIR_SESSION_INDEX_KEY, AIR_SESSION_BATCH_GET_KEY, AIR_SESSION_ARCHIVE_KEY, AIR_SESSION_RENAME_KEY, AIR_SESSION_LIST_SUBSCRIBE_KEY, AIR_SESSION_WORKTREES_KEY, ...(this.transcriptTextEnabled ? [AIR_SESSION_TRANSCRIPT_TEXT_KEY] : [])]
             : [];
     }
 
@@ -163,17 +169,27 @@ export class SessionIndexService {
         return await this.readRows(cwd, options, params.cursor ?? null);
     }
 
-    /** Metadata only: no adapter list paging, session load/resume or history replay. */
-    async batchGet({sessionIds}: SessionBatchGetRequest): Promise<SessionBatchGetResponse> {
+    /** Reads metadata and optional stored text without loading or resuming a session. */
+    async batchGet({sessionIds, _meta}: SessionBatchGetRequest, signal?: AbortSignal): Promise<SessionBatchGetResponse> {
         this.require(SESSION_BATCH_GET_METHOD);
+        const text = transcriptTextOptions(_meta, sessionIds);
+        if (text && !this.transcriptTextEnabled) throw RequestError.invalidParams(undefined, "Declare sessionTranscriptText in initialize first");
+        throwIfRequestCancelled(signal);
         if (sessionIds.length === 0) return {sessions: []};
-        await this.host.ensureAppServer();
+        await withRequestCancellation(this.host.ensureAppServer(), signal);
         const client = this.host.client();
         const entries = await this.host.runWithProcessCheck(() => readSessionBatchMetadata(
-            client.appServerClient, client.getHomePath(), sessionIds,
+            client.appServerClient, client.getHomePath(), sessionIds, signal,
         ));
         // `thread/read` gives the fork parent, so the rows need no background read for it.
-        return {sessions: await this.rows(entries.map(entry => ({...entry, read: true as const})), true)};
+        const rows = await withRequestCancellation(this.rows(entries.map(entry => ({...entry, read: true as const})), true), signal);
+        if (!text) return {sessions: rows};
+        const requestedCwds = new Set(canonicalCwds(text.cwd));
+        const row = rows.find(row => canonicalCwds(row.cwd).some(cwd => requestedCwds.has(cwd)));
+        const entry = entries.find(entry => entry.thread.id === row?.sessionId);
+        if (!row || !entry) return {sessions: []};
+        const snapshot = await readTranscriptText(client.appServerClient, entry.thread, text.mode, signal);
+        return {sessions: snapshot ? [{...row, _meta: withAirMeta(row._meta, "transcriptTextSnapshot", snapshot)}] : []};
     }
 
     /**
@@ -236,9 +252,14 @@ export class SessionIndexService {
     /** `_session/rename`. */
     async rename({sessionId, title}: SessionRenameRequest): Promise<Record<string, never>> {
         this.require(SESSION_RENAME_METHOD);
-        await this.host.ensureAppServer();
-        await this.titles.rename(sessionId, title);
+        await this.setTitle({sessionId, title});
         return {};
+    }
+
+    /** Standard title requests share persistence, normalization and automatic-title suppression with AIR. */
+    async setTitle({sessionId, title}: acp.SetSessionTitleRequest): Promise<acp.SetSessionTitleResponse> {
+        await this.host.ensureAppServer();
+        return {title: await this.titles.rename(sessionId, title)};
     }
 
     /**
@@ -272,25 +293,21 @@ export class SessionIndexService {
                     throw sessionNotFoundRequestError(sessionId);
                 }
             });
+            // Tell the client why it closed before ending this operation's delivery fence.
+            if (archived ? open : this.host.session(sessionId) !== undefined) {
+                await publishAirSessionMetadata(new ACPSessionConnection(this.host.connection(), sessionId), AIR_ARCHIVED_KEY, archived);
+            }
         } finally {
             if (archived) this.host.endSessionCloseFence(sessionId);
-        }
-        // An archived session was closed above: the update still goes to its client, to tell it why.
-        if (archived ? open : this.host.session(sessionId) !== undefined) {
-            await new ACPSessionConnection(this.host.connection(), sessionId).update({
-                sessionUpdate: "session_info_update",
-                _meta: withAirMeta(undefined, AIR_ARCHIVED_KEY, archived),
-            });
         }
         return {};
     }
 
     /**
-     * Deletes the thread for `session/delete`: AIR then means "delete", not "done", because it has
-     * `_session/archive` for that. A thread that this connection had open but Codex never persisted (no
-     * prompt yet) is gone with the close, so it counts as deleted.
+     * Permanently deletes the stored thread. V2 delete is idempotent. V1 also succeeds if closing an
+     * unpersisted thread already removed it.
      */
-    async deleteThread(sessionId: string, hadLocalSession: boolean): Promise<void> {
+    async deleteThread(sessionId: string, missingIsSuccess: boolean): Promise<void> {
         await this.writes.run(sessionId, async () => {
             let outcome;
             try {
@@ -300,7 +317,7 @@ export class SessionIndexService {
             } catch (err) {
                 throw sessionIndexRequestError(sessionId, err);
             }
-            if (outcome === "missing" && !hadLocalSession) {
+            if (outcome === "missing" && !missingIsSuccess) {
                 throw sessionNotFoundRequestError(sessionId);
             }
             this.activity.forget(sessionId);
