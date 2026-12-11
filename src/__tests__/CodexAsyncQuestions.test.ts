@@ -1,7 +1,10 @@
 import {describe, expect, it, vi} from "vitest";
 import type {CreateElicitationResponse} from "@agentclientprotocol/sdk/unstable";
+import type {ServerNotification} from "../app-server";
 import {
     AsyncQuestionClient,
+    asyncQuestionDeliveriesFor,
+    AsyncQuestionDeliveries,
     AsyncQuestionElicitations,
     asyncQuestionItemId,
     formatAsyncQuestionReply,
@@ -10,6 +13,13 @@ import {
 } from "../CodexAsyncQuestions";
 
 const reply = {questionItemId: asyncQuestionItemId("item", 0), question: "Which environment?", answer: "Staging"};
+
+const completed: ServerNotification = {method: "item/completed", params: {
+    threadId: "thread-1", turnId: "turn-1", completedAtMs: 0,
+    item: {type: "agentMessage", id: "question", text: "Which environment?", phase: "final_answer",
+        moderation: null, memoryCitation: null, delivery: "async",
+        questions: [{title: "Which environment?", options: ["Staging", "Production"]}]},
+}};
 
 describe("async question replies", () => {
     it("formats answers in Codex's reply envelope", () => {
@@ -69,13 +79,8 @@ describe("async question disposal", () => {
         const steering = {executeOrQueueSteeringRequest: vi.fn().mockResolvedValue({outcome: "injected"})};
         const capabilities = {elicitation: {form: {}}, session: {notices: {}}};
         const client = new AsyncQuestionClient("thread-1", connection, capabilities, steering);
-        const questions = new AsyncQuestionElicitations("thread-1", capabilities, client);
-        questions.handleNotification({method: "item/completed", params: {
-            threadId: "thread-1", turnId: "turn-1", completedAtMs: 0,
-            item: {type: "agentMessage", id: "question", text: "Which environment?", phase: "final_answer",
-                moderation: null, memoryCitation: null, delivery: "async",
-                questions: [{title: "Which environment?", options: ["Staging", "Production"]}]},
-        }});
+        const questions = new AsyncQuestionElicitations("thread-1", capabilities, client, new AsyncQuestionDeliveries());
+        questions.handleNotification(completed);
         questions.dispose();
         answer(response);
         await pending;
@@ -91,5 +96,58 @@ describe("async question disposal", () => {
         } else {
             expect(connection.notify).not.toHaveBeenCalled();
         }
+    });
+});
+
+describe("async question deliveries", () => {
+    function setup() {
+        let answer!: (response: CreateElicitationResponse) => void;
+        const pending = new Promise<CreateElicitationResponse>(resolve => { answer = resolve; });
+        const connection = {request: vi.fn(() => pending), notify: vi.fn().mockResolvedValue(undefined)};
+        const steering = {executeOrQueueSteeringRequest: vi.fn().mockResolvedValue({outcome: "injected"})};
+        const capabilities = {elicitation: {form: {}}, session: {notices: {}}};
+        const client = new AsyncQuestionClient("thread-1", connection, capabilities, steering);
+        const questions = new AsyncQuestionElicitations("thread-1", capabilities, client, new AsyncQuestionDeliveries());
+        return {answer, pending, connection, steering, questions};
+    }
+
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+    it("claims the text and the form of an item once each, per thread", () => {
+        const deliveries = new AsyncQuestionDeliveries();
+        expect(deliveries.claimText("thread-1", "item")).toBe(true);
+        expect(deliveries.claimText("thread-1", "item")).toBe(false);
+        expect(deliveries.claimForm("thread-1", "item")).toBe(true);
+        expect(deliveries.claimForm("thread-1", "item")).toBe(false);
+        expect(deliveries.claimText("thread-2", "item")).toBe(true);
+        expect(deliveries.claimForm("thread-2", "item")).toBe(true);
+    });
+
+    it("is one record per session state", () => {
+        const state = {};
+        const deliveries = asyncQuestionDeliveriesFor(state);
+        expect(asyncQuestionDeliveriesFor(state)).toBe(deliveries);
+        expect(asyncQuestionDeliveriesFor({})).not.toBe(deliveries);
+    });
+
+    it("keeps one open form when Codex reports the completion again", () => {
+        const {connection, questions} = setup();
+        questions.handleNotification(completed);
+        questions.handleNotification(completed);
+        expect(connection.request).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not reopen an answered form or send a second answer", async () => {
+        const {answer, pending, connection, steering, questions} = setup();
+        questions.handleNotification(completed);
+        answer({action: "accept", content: {question_0: "Staging"}});
+        await pending;
+        await tick();
+        expect(steering.executeOrQueueSteeringRequest).toHaveBeenCalledTimes(1);
+
+        questions.handleNotification(completed);
+        await tick();
+        expect(connection.request).toHaveBeenCalledTimes(1);
+        expect(steering.executeOrQueueSteeringRequest).toHaveBeenCalledTimes(1);
     });
 });

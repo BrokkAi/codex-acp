@@ -7,6 +7,7 @@ import {
     connectSession,
     createTurn,
     dump,
+    indexOf,
     itemCompleted,
     itemStarted,
     type PromptSession,
@@ -87,6 +88,16 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
             ? [entry.sessionUpdate] : []);
     }
 
+    /** The agent message chunks that carry the question text, in wire order. */
+    function questionChunks(client: PromptSession) {
+        return client.transcript.flatMap(entry => {
+            if (!("sessionUpdate" in entry) || entry.sessionUpdate.sessionUpdate !== "agent_message_chunk") return [];
+            const content = entry.sessionUpdate.content as {type?: unknown, text?: unknown};
+            return content?.type === "text" && typeof content.text === "string" && content.text.includes("Which environment?")
+                ? [content.text] : [];
+        });
+    }
+
     it('asks the questions and steers the answers into the turn that asked them', async () => {
         const {client, steers} = await connect(async () => ({
             action: "accept",
@@ -101,6 +112,81 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
             steers,
             notices: notices(client),
         })).toMatchFileSnapshot(`data/async-questions-v${protocolVersion}-answered.json`);
+    });
+
+    // Hard-won: mjolnir#1265. Codex can report the same completed question again; the client must see one
+    // question, one form, and one answer, whatever the repeats.
+    it('shows the question and its form once when Codex reports the completion again', async () => {
+        const {client, steers} = await connect(async () => ({
+            action: "accept",
+            content: {question_0: "Staging", question_1: "Use the new API"},
+        }));
+        await askDuringTurn(client);
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        await finishTurn(client);
+
+        // The completion repeats after the turn ended and the form was answered.
+        client.emit(itemCompleted(questionItem));
+        await settle();
+
+        expect(questionChunks(client)).toHaveLength(1);
+        expect(elicitationRequests(client)).toHaveLength(1);
+        expect(steers).toHaveLength(1);
+        expect(client.turnStartParams).toHaveLength(1);
+        // Every answer of the one form went out together.
+        const input = (steers[0] as {input: Array<{text: string}>}).input[0]!.text;
+        expect(input).toContain("Staging");
+        expect(input).toContain("Use the new API");
+        await expect(dump({
+            form: elicitationRequests(client)[0],
+            questionChunks: questionChunks(client),
+            steers,
+            turnStarts: client.turnStartParams.length,
+        })).toMatchFileSnapshot(`data/async-questions-v${protocolVersion}-repeated.json`);
+    });
+
+    it('keeps one open form when Codex reports the completion again', async () => {
+        let answer!: (response: acpV2.CreateElicitationResponse) => void;
+        const {client, steers} = await connect(() => new Promise(resolve => { answer = resolve; }));
+        await askDuringTurn(client);
+        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(1));
+
+        client.emit(itemCompleted(questionItem));
+        await settle();
+        expect(questionChunks(client)).toHaveLength(1);
+        expect(elicitationRequests(client)).toHaveLength(1);
+
+        answer({action: "accept", content: {question_0: "Staging"}});
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        await finishTurn(client);
+        expect(client.turnStartParams).toHaveLength(1);
+    });
+
+    it('shows the question text before its form in a turn no prompt started', async () => {
+        const {client, steers} = await connect(async () => ({action: "accept", content: {question_0: "Staging"}}));
+        // A Codex-initiated turn right after `session/new`, before any `session/prompt`.
+        client.emit(turnStarted());
+        client.emit(itemStarted(questionItem));
+        client.emit(itemCompleted(questionItem));
+        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(1));
+
+        const textIndex = indexOf(client.transcript, entry => "sessionUpdate" in entry
+            && entry.sessionUpdate.sessionUpdate === "agent_message_chunk");
+        const formIndex = indexOf(client.transcript, entry => "elicitationRequest" in entry);
+        expect(textIndex).toBeGreaterThanOrEqual(0);
+        expect(formIndex).toBeGreaterThan(textIndex);
+        expect(questionChunks(client)).toHaveLength(1);
+
+        // The answer joins the turn no prompt owns.
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        expect(client.turnStartParams).toHaveLength(0);
+
+        client.emit(itemCompleted(questionItem));
+        client.emit(turnCompleted());
+        await settle();
+        expect(questionChunks(client)).toHaveLength(1);
+        expect(elicitationRequests(client)).toHaveLength(1);
+        expect(steers).toHaveLength(1);
     });
 
     it('identifies separate forms in the same turn by their questions', async () => {

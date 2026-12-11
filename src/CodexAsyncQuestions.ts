@@ -36,6 +36,55 @@ export type AsyncQuestionReply = {questionItemId: string, question: string, answ
 
 type AsyncQuestionMessage = ThreadItem & {type: "agentMessage"};
 
+/** A completed agent message Codex delivered asynchronously, as `request_user_input_async` emits it. */
+export function isAsyncMessage(item: ThreadItem): item is AsyncQuestionMessage {
+    return item.type === "agentMessage" && item.delivery === "async";
+}
+
+/** An async message that carries questions for the user. */
+export function isAsyncQuestionMessage(item: ThreadItem): item is AsyncQuestionMessage {
+    return isAsyncMessage(item) && (item.questions?.length ?? 0) > 0;
+}
+
+/**
+ * One owner per session decides what already reached the client for each async message. Codex can
+ * report the same completed message again; the repeat must not show the text twice, reopen a form
+ * that was already answered, or send a second answer. The record lives as long as the session, so
+ * it holds across event handlers and app-server restarts.
+ */
+export class AsyncQuestionDeliveries {
+    private readonly items = new Map<string, {text: boolean, form: boolean}>();
+
+    /** Whether the message text of this item still has to be sent. */
+    claimText(threadId: string, itemId: string): boolean {
+        return this.claim(threadId, itemId, "text");
+    }
+
+    /** Whether the question form of this item still has to be opened. */
+    claimForm(threadId: string, itemId: string): boolean {
+        return this.claim(threadId, itemId, "form");
+    }
+
+    private claim(threadId: string, itemId: string, part: "text" | "form"): boolean {
+        const key = `${threadId}:${itemId}`;
+        const item = this.items.get(key) ?? {text: false, form: false};
+        this.items.set(key, item);
+        if (item[part]) return false;
+        item[part] = true;
+        return true;
+    }
+}
+
+/** The session state that carries the session's deliveries. */
+export interface AsyncQuestionDeliveryState {
+    asyncQuestionDeliveries?: AsyncQuestionDeliveries;
+}
+
+/** The one record of what a session already delivered; created on first use. */
+export function asyncQuestionDeliveriesFor(state: AsyncQuestionDeliveryState): AsyncQuestionDeliveries {
+    return state.asyncQuestionDeliveries ??= new AsyncQuestionDeliveries();
+}
+
 /** The id Codex clients give a question: the tool name, the id of the message that asked it, and its index. */
 export function asyncQuestionItemId(messageId: string, index: number): string {
     return JSON.stringify([TOOL_NAME, messageId, index]);
@@ -180,6 +229,7 @@ export class AsyncQuestionElicitations {
         private readonly sessionId: string,
         private readonly clientCapabilities: acp.ClientCapabilities | null,
         private readonly client: AsyncQuestionClient,
+        private readonly deliveries: AsyncQuestionDeliveries,
     ) {}
 
     /** Opens the questions of a completed async message without waiting for an answer. */
@@ -187,8 +237,7 @@ export class AsyncQuestionElicitations {
         switch (notification.method) {
             case "item/completed": {
                 const {threadId, item} = notification.params;
-                if (threadId === this.sessionId && item.type === "agentMessage" && item.delivery === "async"
-                    && (item.questions?.length ?? 0) > 0) {
+                if (threadId === this.sessionId && isAsyncQuestionMessage(item)) {
                     this.ask(item);
                 }
                 return;
@@ -205,7 +254,8 @@ export class AsyncQuestionElicitations {
     }
 
     private ask(message: AsyncQuestionMessage): void {
-        if (!clientSupportsFormElicitation(this.clientCapabilities) || this.requests.has(message.id)) return;
+        // The form opens once per question, whatever happens to it afterwards.
+        if (!clientSupportsFormElicitation(this.clientCapabilities) || !this.deliveries.claimForm(this.sessionId, message.id)) return;
         const pending = new AbortController();
         this.requests.set(message.id, pending);
         const questions = formQuestions(message);

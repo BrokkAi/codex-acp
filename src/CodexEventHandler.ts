@@ -73,6 +73,7 @@ import type {SubagentState} from "./subagents/AcpSubagents";
 import {updateRateLimits} from "./RateLimitsMap";
 import {AGENT_FILE_CHANGE_REPORT_MAX_DIFF_BYTES} from "./AgentFileChangeReport";
 import {createSessionNotice} from "./SessionNotice";
+import {asyncQuestionDeliveriesFor, isAsyncMessage} from "./CodexAsyncQuestions";
 import {isStaleAutomaticTitleEcho} from "./SessionIndexTitles";
 import {readableServiceErrorMessage, userFacingFailureMessage} from "./ServiceErrorMessage";
 
@@ -1167,9 +1168,14 @@ export class CodexEventHandler {
                 return this.renderer.render(WebSearchReporter.completed(event.item));
             case "collabAgentToolCall":
                 return this.renderer.render(this.subagents.legacyCollaborationCompleted(event.item));
-            case "agentMessage":
+            case "agentMessage": {
+                // Codex can report a completed async message again; the session's deliveries decide
+                // whether its text still has to be shown.
+                if (isAsyncMessage(event.item)
+                    && !asyncQuestionDeliveriesFor(this.sessionState).claimText(event.threadId, event.item.id)) return null;
                 this.rememberAgentMessagePhase(event.item, event.threadId);
                 return this.flushAgentMessageText(event.item, event.threadId);
+            }
             case "plan":
                 return await this.createCompletedPlanEvent(event.item);
             case "contextCompaction":

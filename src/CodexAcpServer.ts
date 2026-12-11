@@ -223,7 +223,7 @@ import {
     sessionReadStorageMetadata,
     sessionReadStorageTip,
 } from "./SessionReadSnapshot";
-import {asyncQuestionReplyHistory, AsyncQuestionClient, AsyncQuestionElicitations, isAsyncQuestionReplyPrompt, renderAsyncQuestionReply} from "./CodexAsyncQuestions";
+import {asyncQuestionDeliveriesFor, asyncQuestionReplyHistory, AsyncQuestionClient, type AsyncQuestionDeliveries, AsyncQuestionElicitations, isAsyncQuestionReplyPrompt, renderAsyncQuestionReply} from "./CodexAsyncQuestions";
 import {
     createAgentTextMessageChunk,
     createAgentTextThoughtChunk,
@@ -401,7 +401,8 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     mcpServers?: Array<AcpMcpServer>;
     sessionMcpServers?: Array<string>;
     currentGoal?: ThreadGoalSnapshot | null;
-    emittedAsyncMessages?: Set<string>;
+    /** Which async question messages already reached the client; one owner for the session's text and forms. */
+    asyncQuestionDeliveries?: AsyncQuestionDeliveries;
     executionUpdates?: boolean;
     executionRevision?: number;
     goalRevision: number;
@@ -1992,13 +1993,14 @@ export class CodexAcpServer {
                 }
                 const interactions = this.getSessionInteractions(sessionState);
                 interactions.permission.handleNotification(event);
-                this.asyncQuestionsFor(sessionState).handleNotification(event);
                 await this.trackCodexForegroundWork(sessionState, event);
                 await this.trackSteerLanding(sessionState, event);
                 this.handleSkillsChanged(sessionState, event);
                 // Codex-started turns carry no `userMessage` item; `handleSessionScopedNotification`
                 // already drops that item type, so nothing is synthesized here.
                 await baselineEventHandler.handleSessionScopedNotification(event);
+                // After the question text is shown, as in `prompt()`.
+                this.asyncQuestionsFor(sessionState).handleNotification(event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
             this.routeChildApprovals({
@@ -6930,7 +6932,7 @@ export class CodexAcpServer {
         if (questions === undefined) {
             questions = new AsyncQuestionElicitations(sessionId, this.clientCapabilities, new AsyncQuestionClient(
                 sessionId, this.connection, this.clientCapabilities, this,
-            ));
+            ), asyncQuestionDeliveriesFor(sessionState));
             this.asyncQuestions.set(sessionId, questions);
         }
         return questions;
